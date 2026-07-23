@@ -6,16 +6,16 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import canvas
-from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Paragraph
 
 PAGE_WIDTH, PAGE_HEIGHT = A4
 MARGIN = 15 * mm
@@ -30,108 +30,22 @@ TEXT_GRAY = colors.HexColor("#333333")
 
 @dataclass
 class BannerData:
-    cliente: str
-    produto: str
-    resumo: str
-    informacoes_tecnicas: str
-    imagem_produto: str | None = None
-
-
-def sanitize_filename(value: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*]', "", value.strip())
-    cleaned = re.sub(r"\s+", "_", cleaned)
-    return cleaned[:80] or "sem_nome"
+    elements: list[dict[str, Any]]
 
 
 def get_documents_folder() -> Path:
     return Path.home() / "Documents"
 
 
-def get_default_output_path(cliente: str, produto: str) -> Path:
+def get_default_output_path() -> Path:
     folder = get_documents_folder()
     folder.mkdir(parents=True, exist_ok=True)
-    date_part = datetime.now().strftime("%Y-%m-%d")
-    filename = f"{sanitize_filename(cliente)}_{sanitize_filename(produto)}_{date_part}.pdf"
+    date_part = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    filename = f"Banner_A4_{date_part}.pdf"
     return folder / filename
 
 
-def _build_styles() -> dict[str, ParagraphStyle]:
-    base = getSampleStyleSheet()
-    return {
-        "produto": ParagraphStyle(
-            "produto",
-            parent=base["Heading1"],
-            fontName="Helvetica-Bold",
-            fontSize=22,
-            textColor=SYSC_BLUE,
-            alignment=TA_CENTER,
-            leading=26,
-            spaceAfter=8,
-        ),
-        "section_title": ParagraphStyle(
-            "section_title",
-            parent=base["Heading2"],
-            fontName="Helvetica-Bold",
-            fontSize=12,
-            textColor=SYSC_BLUE,
-            alignment=TA_CENTER,
-            leading=15,
-            spaceBefore=10,
-            spaceAfter=6,
-        ),
-        "body": ParagraphStyle(
-            "body",
-            parent=base["Normal"],
-            fontName="Helvetica",
-            fontSize=10,
-            textColor=TEXT_GRAY,
-            alignment=TA_JUSTIFY,
-            leading=14,
-        ),
-        "placeholder": ParagraphStyle(
-            "placeholder",
-            parent=base["Normal"],
-            fontName="Helvetica-Oblique",
-            fontSize=10,
-            textColor=colors.HexColor("#888888"),
-            alignment=TA_CENTER,
-            leading=14,
-        ),
-    }
-
-
-def _scaled_image(path: str, max_width: float, max_height: float) -> Image:
-    img = Image(path)
-    ratio = min(max_width / img.drawWidth, max_height / img.drawHeight)
-    img.drawWidth *= ratio
-    img.drawHeight *= ratio
-    return img
-
-
-def _build_product_image(image_path: str | None, styles: dict[str, ParagraphStyle]) -> Table:
-    box_width = 110 * mm
-    box_height = 75 * mm
-
-    if image_path and Path(image_path).exists():
-        content = _scaled_image(image_path, box_width - 8 * mm, box_height - 8 * mm)
-    else:
-        content = Paragraph("Imagem do produto", styles["placeholder"])
-
-    box = Table([[content]], colWidths=[box_width], rowHeights=[box_height])
-    box.setStyle(
-        TableStyle(
-            [
-                ("BOX", (0, 0), (-1, -1), 1, LIGHT_GRAY),
-                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FAFAFA")),
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ]
-        )
-    )
-    return box
-
-
-def _draw_logo(page_canvas: canvas.Canvas, logo_path: Path) -> None:
+def _draw_background_template(c: canvas.Canvas, logo_path: Path) -> None:
     top = PAGE_HEIGHT - MARGIN - 2 * mm
     max_width = 55 * mm
     max_height = 16 * mm
@@ -142,7 +56,7 @@ def _draw_logo(page_canvas: canvas.Canvas, logo_path: Path) -> None:
         ratio = min(max_width / img_width, max_height / img_height)
         draw_width = img_width * ratio
         draw_height = img_height * ratio
-        page_canvas.drawImage(
+        c.drawImage(
             reader,
             MARGIN,
             top - draw_height,
@@ -150,40 +64,24 @@ def _draw_logo(page_canvas: canvas.Canvas, logo_path: Path) -> None:
             height=draw_height,
             mask="auto",
         )
-        return
+    else:
+        c.setFont("Helvetica-Bold", 16)
+        c.setFillColor(SYSC_BLUE)
+        c.drawString(MARGIN, top - 12, "SYSC")
+        c.setFont("Helvetica", 8)
+        c.setFillColor(TEXT_GRAY)
+        c.drawString(MARGIN, top - 22, "System Control")
 
-    page_canvas.setFont("Helvetica-Bold", 16)
-    page_canvas.setFillColor(SYSC_BLUE)
-    page_canvas.drawString(MARGIN, top - 12, "SYSC")
-    page_canvas.setFont("Helvetica", 8)
-    page_canvas.setFillColor(TEXT_GRAY)
-    page_canvas.drawString(MARGIN, top - 22, "System Control")
+    line_y = PAGE_HEIGHT - MARGIN - HEADER_HEIGHT + 2 * mm
+    c.setStrokeColor(SYSC_ORANGE)
+    c.setLineWidth(1.2)
+    c.line(MARGIN, line_y, PAGE_WIDTH - MARGIN, line_y)
 
-
-def _make_page_callback(logo_path: Path, cliente: str):
-    def on_page(page_canvas: canvas.Canvas, doc) -> None:
-        _draw_logo(page_canvas, logo_path)
-
-        page_canvas.setFont("Helvetica", 9)
-        page_canvas.setFillColor(colors.HexColor("#666666"))
-        page_canvas.drawRightString(PAGE_WIDTH - MARGIN, PAGE_HEIGHT - MARGIN - 2 * mm, "Cliente")
-
-        page_canvas.setFont("Helvetica-Bold", 11)
-        page_canvas.setFillColor(TEXT_GRAY)
-        page_canvas.drawRightString(PAGE_WIDTH - MARGIN, PAGE_HEIGHT - MARGIN - 14, cliente or "—")
-
-        line_y = PAGE_HEIGHT - MARGIN - HEADER_HEIGHT + 2 * mm
-        page_canvas.setStrokeColor(SYSC_ORANGE)
-        page_canvas.setLineWidth(1.2)
-        page_canvas.line(MARGIN, line_y, PAGE_WIDTH - MARGIN, line_y)
-
-        page_canvas.setFont("Helvetica", 8)
-        page_canvas.setFillColor(colors.HexColor("#888888"))
-        footer_text = "SYSC System Control"
-        text_width = pdfmetrics.stringWidth(footer_text, "Helvetica", 8)
-        page_canvas.drawString(PAGE_WIDTH - MARGIN - text_width, 10 * mm, footer_text)
-
-    return on_page
+    c.setFont("Helvetica", 8)
+    c.setFillColor(colors.HexColor("#888888"))
+    footer_text = "SYSC System Control"
+    text_width = pdfmetrics.stringWidth(footer_text, "Helvetica", 8)
+    c.drawString(PAGE_WIDTH - MARGIN - text_width, 10 * mm, footer_text)
 
 
 def generate_banner_pdf_fixed(
@@ -191,42 +89,49 @@ def generate_banner_pdf_fixed(
     output_path: Path,
     logo_path: Path,
 ) -> Path:
-    styles = _build_styles()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    doc = SimpleDocTemplate(
-        str(output_path),
-        pagesize=A4,
-        leftMargin=MARGIN,
-        rightMargin=MARGIN,
-        topMargin=MARGIN + HEADER_HEIGHT,
-        bottomMargin=18 * mm,
-        title=f"Apresentação - {data.produto}",
-        author="SYSC System Control",
-    )
+    c = canvas.Canvas(str(output_path), pagesize=A4)
+    
+    # 1. Draw header and footer background
+    _draw_background_template(c, logo_path)
 
-    product_image = _build_product_image(data.imagem_produto, styles)
-    centered_image = Table([[product_image]], colWidths=[CONTENT_WIDTH])
-    centered_image.setStyle(
-        TableStyle(
-            [
-                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ]
-        )
-    )
+    # 2. Draw user elements (images and text)
+    for elem in data.elements:
+        if elem["type"] == "image":
+            pil_img = elem["content"]
+            w = elem["width"]
+            h = elem["height"]
+            x = elem["x"]
+            # Convert top-left (Tkinter Y) to bottom-left (ReportLab Y)
+            y = PAGE_HEIGHT - (elem["y"] + h)
+            c.drawImage(ImageReader(pil_img), x, y, width=w, height=h, mask="auto")
+            
+        elif elem["type"] == "text":
+            text_str = elem["content"]
+            font_size = elem["font_size"]
+            x = elem["x"]
+            
+            # Simple margin-based auto-wrapping so text doesn't flow off the page
+            available_width = PAGE_WIDTH - x - MARGIN
+            if available_width < 50:
+                available_width = 100
 
-    story = [
-        Paragraph(data.produto or "Produto", styles["produto"]),
-        Spacer(1, 6 * mm),
-        centered_image,
-        Spacer(1, 8 * mm),
-        Paragraph("Resumo do produto", styles["section_title"]),
-        Paragraph((data.resumo or "—").replace("\n", "<br/>"), styles["body"]),
-        Paragraph("Informações técnicas", styles["section_title"]),
-        Paragraph((data.informacoes_tecnicas or "—").replace("\n", "<br/>"), styles["body"]),
-    ]
+            elem_color = elem.get("color", "#333333")
+            style = ParagraphStyle(
+                "UserText",
+                fontName="Helvetica",
+                fontSize=font_size,
+                leading=font_size + 4,
+                textColor=colors.HexColor(elem_color),
+            )
+            p = Paragraph(text_str.replace("\n", "<br/>"), style)
+            p_width, p_height = p.wrap(available_width, PAGE_HEIGHT)
+            
+            # Convert top-left (Tkinter Y) to bottom-left (ReportLab Y)
+            y = PAGE_HEIGHT - elem["y"] - p_height
+            p.drawOn(c, x, y)
 
-    on_page = _make_page_callback(logo_path, data.cliente)
-    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+    c.showPage()
+    c.save()
     return output_path
