@@ -20,17 +20,48 @@ from reportlab.platypus import Paragraph
 PAGE_WIDTH, PAGE_HEIGHT = A4
 MARGIN = 15 * mm
 CONTENT_WIDTH = PAGE_WIDTH - 2 * MARGIN
-HEADER_HEIGHT = 24 * mm
 
-SYSC_BLUE = colors.HexColor("#1B2A6B")
+SYSC_BLUE   = colors.HexColor("#1B2A6B")
 SYSC_ORANGE = colors.HexColor("#C86B2A")
-LIGHT_GRAY = colors.HexColor("#E8E8E8")
-TEXT_GRAY = colors.HexColor("#333333")
+LIGHT_GRAY  = colors.HexColor("#E8E8E8")
+TEXT_GRAY   = colors.HexColor("#333333")
+
+_THIS_DIR = Path(__file__).resolve().parent.parent
+
+# Scale factor: Tkinter canvas pixels -> ReportLab points (both 595x842 so scale≈1)
+CANVAS_W = 595
+CANVAS_H = 842
+SCALE_X  = PAGE_WIDTH  / CANVAS_W
+SCALE_Y  = PAGE_HEIGHT / CANVAS_H
+
+# ---------------------------------------------------------------------------
+# Layout constants derived from the original 1414×2000 template,
+# scaled to the A4 PDF page (PAGE_HEIGHT ≈ 841.89 pt).
+#
+# These boundaries define exactly where the image slots live:
+#   • Header area  : top of page  →  HEADER_BOTTOM_PT  from top
+#   • Image area   : HEADER_BOTTOM_PT  →  FOOTER_TOP_PT  from top
+#   • Footer area  : FOOTER_TOP_PT     →  bottom of page
+#
+# The image slot positions (BOXES in ui.py) start at y = 176/2000 * 842 ≈ 74 px
+# and end at y = 1856/2000 * 842 ≈ 782 px from the top of the canvas.
+# The header and footer MUST stay outside [0, HEADER_BOTTOM_PT] and
+# [FOOTER_TOP_PT, PAGE_HEIGHT] respectively so they never overlap images.
+# ---------------------------------------------------------------------------
+TEMPLATE_ORIG_H = 2000          # original template height (px)
+
+# Top boundary of image area (= bottom boundary of header)
+HEADER_BOTTOM_PT = 176 * PAGE_HEIGHT / TEMPLATE_ORIG_H   # ≈ 74.1 pt from top
+
+# Bottom boundary of image area (= top boundary of footer)
+FOOTER_TOP_PT    = 1856 * PAGE_HEIGHT / TEMPLATE_ORIG_H  # ≈ 781.5 pt from top
+FOOTER_HEIGHT_PT = PAGE_HEIGHT - FOOTER_TOP_PT           # ≈ 60.4 pt
 
 
 @dataclass
 class BannerData:
     elements: list[dict[str, Any]]
+    background_image: Image.Image | None = None
 
 
 def get_documents_folder() -> Path:
@@ -45,44 +76,112 @@ def get_default_output_path() -> Path:
     return folder / filename
 
 
-def _draw_background_template(c: canvas.Canvas, logo_path: Path) -> None:
-    top = PAGE_HEIGHT - MARGIN - 2 * mm
-    max_width = 55 * mm
-    max_height = 16 * mm
+# ---------------------------------------------------------------------------
+# Header helper
+# Draws logo + decorative lines strictly within the top HEADER_BOTTOM_PT of
+# the page (≈ top 74 pt), which is the region ABOVE the image slots.
+# ---------------------------------------------------------------------------
+
+def _draw_header(c: canvas.Canvas, logo_path: Path) -> None:
+    """Draw the SYSC branded header confined to the header area (above image slots).
+
+    The header area extends from the top of the page to HEADER_BOTTOM_PT
+    (≈ 74 pt from top). Logo and lines are placed proportionally within
+    this strip to avoid overlapping image slots.
+    """
+    # Available header height in points
+    available_h = HEADER_BOTTOM_PT   # ≈ 74.1 pt
+
+    # Logo occupies the upper ~75 % of the header strip
+    logo_h = available_h * 0.75          # ≈ 55.6 pt
+    logo_w = logo_h * 3.5               # ~3.5:1 wide (matches logo_sysc.png proportions)
+
+    top_margin = available_h * 0.06      # ≈ 4.5 pt gap from page top
+
+    # ReportLab y-origin is at BOTTOM; convert top-down positions:
+    logo_y_rl = PAGE_HEIGHT - top_margin - logo_h  # bottom-left of logo in RL coords
 
     if logo_path.exists():
-        reader = ImageReader(str(logo_path))
-        img_width, img_height = reader.getSize()
-        ratio = min(max_width / img_width, max_height / img_height)
-        draw_width = img_width * ratio
-        draw_height = img_height * ratio
         c.drawImage(
-            reader,
-            MARGIN,
-            top - draw_height,
-            width=draw_width,
-            height=draw_height,
+            str(logo_path),
+            MARGIN, logo_y_rl,
+            width=logo_w,
+            height=logo_h,
+            preserveAspectRatio=True,
+            anchor="sw",
             mask="auto",
         )
-    else:
-        c.setFont("Helvetica-Bold", 16)
-        c.setFillColor(SYSC_BLUE)
-        c.drawString(MARGIN, top - 12, "SYSC")
-        c.setFont("Helvetica", 8)
-        c.setFillColor(TEXT_GRAY)
-        c.drawString(MARGIN, top - 22, "System Control")
 
-    line_y = PAGE_HEIGHT - MARGIN - HEADER_HEIGHT + 2 * mm
+    # Decorative lines at the BOTTOM of the header strip
+    # (positioned just above HEADER_BOTTOM_PT so they separate header from image area)
+    orange_y_from_top = available_h - 10   # ≈ 64 pt from top
+    blue_y_from_top   = available_h -  5   # ≈ 69 pt from top
+
+    line_y_orange = PAGE_HEIGHT - orange_y_from_top
+    line_y_blue   = PAGE_HEIGHT - blue_y_from_top
+
     c.setStrokeColor(SYSC_ORANGE)
+    c.setLineWidth(3)
+    c.line(MARGIN, line_y_orange, PAGE_WIDTH - MARGIN, line_y_orange)
+
+    c.setStrokeColor(SYSC_BLUE)
     c.setLineWidth(1.2)
-    c.line(MARGIN, line_y, PAGE_WIDTH - MARGIN, line_y)
+    c.line(MARGIN, line_y_blue, PAGE_WIDTH - MARGIN, line_y_blue)
 
+    c.setStrokeColor(colors.black)
+    c.setLineWidth(1)
+
+
+# ---------------------------------------------------------------------------
+# Footer helper
+# Draws decorative lines + contact text strictly within the footer area
+# (≈ bottom 60 pt of the page), which is the region BELOW the image slots.
+# ---------------------------------------------------------------------------
+
+def _draw_footer(c: canvas.Canvas) -> None:
+    """Draw the SYSC branded footer confined to the footer area (below image slots).
+
+    The footer area extends from FOOTER_TOP_PT (≈ 782 pt from top) to the
+    bottom of the page (≈ 60 pt tall). Lines and text are placed within this
+    strip to avoid overlapping image slots.
+    """
+    # In ReportLab (y from bottom), the footer occupies 0 to FOOTER_HEIGHT_PT.
+    # Place the decorative lines near the TOP of the footer strip
+    # (= just below the last image slot = just below FOOTER_TOP_PT from top).
+    orange_y_rl = FOOTER_HEIGHT_PT - 4   # a few pt below the slot boundary
+    blue_y_rl   = FOOTER_HEIGHT_PT - 8
+
+    c.setStrokeColor(SYSC_ORANGE)
+    c.setLineWidth(3)
+    c.line(MARGIN, orange_y_rl, PAGE_WIDTH - MARGIN, orange_y_rl)
+
+    c.setStrokeColor(SYSC_BLUE)
+    c.setLineWidth(1.2)
+    c.line(MARGIN, blue_y_rl, PAGE_WIDTH - MARGIN, blue_y_rl)
+
+    c.setStrokeColor(colors.black)
+    c.setLineWidth(1)
+
+    # Contact text centred in the lower half of the footer strip
+    text_y = FOOTER_HEIGHT_PT * 0.25    # ≈ 15 pt from bottom
     c.setFont("Helvetica", 8)
-    c.setFillColor(colors.HexColor("#888888"))
-    footer_text = "SYSC System Control"
-    text_width = pdfmetrics.stringWidth(footer_text, "Helvetica", 8)
-    c.drawString(PAGE_WIDTH - MARGIN - text_width, 10 * mm, footer_text)
+    c.setFillColor(SYSC_BLUE)
 
+    col_w  = CONTENT_WIDTH / 3
+    col1_x = MARGIN
+    col2_x = MARGIN + col_w
+    col3_x = MARGIN + col_w * 2
+
+    c.drawCentredString(col1_x + col_w / 2, text_y, "SãoPaulo/Brasil")
+    c.drawCentredString(col2_x + col_w / 2, text_y, "contato@sysc.com.br")
+    c.drawCentredString(col3_x + col_w / 2, text_y, "+55 11 5589 9925")
+
+    c.setFillColor(colors.black)
+
+
+# ---------------------------------------------------------------------------
+# Main PDF generation
+# ---------------------------------------------------------------------------
 
 def generate_banner_pdf_fixed(
     data: BannerData,
@@ -92,27 +191,43 @@ def generate_banner_pdf_fixed(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     c = canvas.Canvas(str(output_path), pagesize=A4)
-    
-    # 1. Draw header and footer background
-    _draw_background_template(c, logo_path)
 
-    # 2. Draw user elements (images and text)
+    # 0. Draw background image (if present) across the entire A4 page area
+    if data.background_image is not None:
+        c.drawImage(
+            ImageReader(data.background_image),
+            0, 0,
+            width=PAGE_WIDTH,
+            height=PAGE_HEIGHT,
+            mask="auto"
+        )
+
+    # 1. Draw branded header (confined to top HEADER_BOTTOM_PT of page)
+    #    and footer (confined to bottom FOOTER_HEIGHT_PT of page).
+    #    Neither region overlaps the image slot areas.
+    _draw_header(c, logo_path)
+    _draw_footer(c)
+
+    # 2. Draw user elements (images and text) in the image/content area.
+    #    Image coordinates come from the Tkinter canvas (top-left origin,
+    #    pixels 1:1 with PDF points) and are converted to ReportLab's
+    #    bottom-left origin by the formula: y_rl = PAGE_HEIGHT - (y_tk + h).
     for elem in data.elements:
         if elem["type"] == "image":
             pil_img = elem["content"]
             w = elem["width"]
             h = elem["height"]
             x = elem["x"]
-            # Convert top-left (Tkinter Y) to bottom-left (ReportLab Y)
+            # Convert Tkinter top-left Y → ReportLab bottom-left Y
             y = PAGE_HEIGHT - (elem["y"] + h)
             c.drawImage(ImageReader(pil_img), x, y, width=w, height=h, mask="auto")
-            
+
         elif elem["type"] == "text":
-            text_str = elem["content"]
+            text_str  = elem["content"]
             font_size = elem["font_size"]
-            x = elem["x"]
-            
-            # Simple margin-based auto-wrapping so text doesn't flow off the page
+            x         = elem["x"]
+
+            # Simple margin-based auto-wrapping so text doesn't flow off page
             available_width = PAGE_WIDTH - x - MARGIN
             if available_width < 50:
                 available_width = 100
@@ -127,8 +242,8 @@ def generate_banner_pdf_fixed(
             )
             p = Paragraph(text_str.replace("\n", "<br/>"), style)
             p_width, p_height = p.wrap(available_width, PAGE_HEIGHT)
-            
-            # Convert top-left (Tkinter Y) to bottom-left (ReportLab Y)
+
+            # Convert Tkinter top-left Y → ReportLab bottom-left Y
             y = PAGE_HEIGHT - elem["y"] - p_height
             p.drawOn(c, x, y)
 

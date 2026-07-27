@@ -6,6 +6,7 @@ import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk, simpledialog
+import fitz  # PyMuPDF — PDF rendering
 from PIL import Image, ImageTk, ImageGrab
 
 from app.pdf_generator import BannerData, generate_banner_pdf_fixed, get_default_output_path
@@ -13,11 +14,96 @@ from app.pdf_generator import BannerData, generate_banner_pdf_fixed, get_default
 APP_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = APP_DIR / "assets"
 DEFAULT_LOGO = ASSETS_DIR / "logo_sysc.png"
+BANNER_TEMPLATE = ASSETS_DIR / "banner_template.png"
 
+# A4 canvas pixel dimensions (595 x 842 matches ReportLab points 1:1)
+CANVAS_W = 595
+CANVAS_H = 842
+
+# Target slots corresponding to colored areas on the background template
+BOXES = [
+    # 1. Lilac: x=46..672, y=176..1044 (628x870 in 1414x2000 coordinates)
+    {"x": 46 * 595 / 1414, "y": 176 * 842 / 2000, "w": 628 * 595 / 1414, "h": 870 * 842 / 2000},
+    # 2. Blue: x=708..1364, y=188..528 (658x342 in 1414x2000 coordinates)
+    {"x": 708 * 595 / 1414, "y": 188 * 842 / 2000, "w": 658 * 595 / 1414, "h": 342 * 842 / 2000},
+    # 3. Orange: x=706..1362, y=572..1044 (658x474 in 1414x2000 coordinates)
+    {"x": 706 * 595 / 1414, "y": 572 * 842 / 2000, "w": 658 * 595 / 1414, "h": 474 * 842 / 2000},
+    # 4. Green: x=46..1364, y=1088..1856 (1320x770 in 1414x2000 coordinates)
+    {"x": 46 * 595 / 1414, "y": 1088 * 842 / 2000, "w": 1320 * 595 / 1414, "h": 770 * 842 / 2000}
+]
+
+def fit_image_contain(pil_img: Image.Image, target_w: float, target_h: float) -> Image.Image:
+    """Resize the PIL image to fit entirely within the target area (object-fit: contain).
+    
+    Preserves the original aspect ratio, never crops, never stretches.
+    The result is a new RGBA image of exactly (target_w x target_h) pixels,
+    with the resized image centered and the remaining area transparent.
+    If the image is already smaller than the slot in both dimensions, it is
+    not upscaled unnecessarily — it is placed at its original size, centered.
+    """
+    target_w = int(target_w)
+    target_h = int(target_h)
+    img_w, img_h = pil_img.size
+
+    # Compute scale factor to fit inside the target box without upscaling
+    scale = min(target_w / img_w, target_h / img_h, 1.0)  # 1.0 cap prevents upscaling
+    new_w = max(1, int(img_w * scale))
+    new_h = max(1, int(img_h * scale))
+
+    # Only resize if needed
+    if (new_w, new_h) != (img_w, img_h):
+        resized = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    else:
+        resized = pil_img.copy()
+
+    # Create a transparent canvas of the exact slot size
+    canvas_img = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+
+    # Center the resized image inside the transparent canvas
+    offset_x = (target_w - new_w) // 2
+    offset_y = (target_h - new_h) // 2
+
+    # Ensure source is RGBA for compositing
+    if resized.mode != "RGBA":
+        resized = resized.convert("RGBA")
+
+    canvas_img.paste(resized, (offset_x, offset_y), resized)
+    return canvas_img
+
+def fit_image_cover(pil_img: Image.Image, target_w: float, target_h: float) -> Image.Image:
+    """Resize and crop the PIL image to cover the target area (object-fit: cover).
+    
+    Preserves original aspect ratio without deformation.
+    Fills the entire target box (target_w x target_h), cropping excess proportionally
+    and centered.
+    Returns an RGBA PIL Image of exactly (target_w x target_h) pixels.
+    """
+    target_w = int(target_w)
+    target_h = int(target_h)
+    img_w, img_h = pil_img.size
+
+    if img_w <= 0 or img_h <= 0:
+        return Image.new("RGBA", (target_w, target_h), (255, 255, 255, 255))
+
+    scale = max(target_w / img_w, target_h / img_h)
+    new_w = max(1, int(round(img_w * scale)))
+    new_h = max(1, int(round(img_h * scale)))
+
+    resized = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    left = (new_w - target_w) // 2
+    top = (new_h - target_h) // 2
+    right = left + target_w
+    bottom = top + target_h
+
+    cropped = resized.crop((left, top, right, bottom))
+    if cropped.mode != "RGBA":
+        cropped = cropped.convert("RGBA")
+    return cropped
 
 class BannerApp(tk.Tk):
     COLOR_MAP = {
-        "Preto": "#333333",
+        "Preto": "#000000",
         "Azul SYSC": "#1B2A6B",
         "Laranja SYSC": "#C86B2A",
         "Cinza": "#888888",
@@ -37,6 +123,11 @@ class BannerApp(tk.Tk):
         self.selection_box_id = None
         self.drag_start_x = 0
         self.drag_start_y = 0
+
+        # Background image state
+        self.bg_image_data = None
+        self._custom_bg_canvas_id = None
+        self._custom_bg_photo = None
         
         # State control flag to prevent infinite loops during sidebar update
         self._updating_sidebar = False
@@ -103,45 +194,17 @@ class BannerApp(tk.Tk):
         import_img_btn = ttk.Button(btn_frame, text="Importar Imagem...", command=self._import_image_file)
         import_img_btn.pack(fill=tk.X, pady=4)
 
+        bg_img_btn = ttk.Button(btn_frame, text="Imagem de fundo", command=self._select_background_image)
+        bg_img_btn.pack(fill=tk.X, pady=4)
+
+        remove_bg_btn = ttk.Button(btn_frame, text="Remover Imagem de Fundo", command=self._remove_background_image)
+        remove_bg_btn.pack(fill=tk.X, pady=4)
+
         clear_btn = ttk.Button(btn_frame, text="Limpar Tudo", command=self._clear_canvas)
         clear_btn.pack(fill=tk.X, pady=4)
 
         separator1 = tk.Frame(sidebar, height=1, bg="#E8E8E8")
         separator1.pack(fill=tk.X, padx=16, pady=12)
-
-        # 2. Text Properties Control Section (Real-time updates)
-        prop_frame = ttk.LabelFrame(sidebar, text=" Propriedades do Texto ", padding=10)
-        prop_frame.pack(fill=tk.X, padx=16, pady=4)
-
-        ttk.Label(prop_frame, text="Escreva o texto:").pack(anchor=tk.W, pady=(0, 2))
-        self.text_entry = ttk.Entry(prop_frame, textvariable=self.text_var, font=("Segoe UI", 10))
-        self.text_entry.pack(fill=tk.X, pady=(0, 8))
-
-        # Size and Color row
-        size_color_frame = ttk.Frame(prop_frame)
-        size_color_frame.pack(fill=tk.X)
-        size_color_frame.columnconfigure(0, weight=1)
-        size_color_frame.columnconfigure(1, weight=1)
-
-        ttk.Label(size_color_frame, text="Tamanho:").grid(row=0, column=0, sticky=tk.W, pady=(0, 2))
-        self.size_spinbox = ttk.Spinbox(size_color_frame, from_=6, to=120, textvariable=self.font_size_var, width=8)
-        self.size_spinbox.grid(row=1, column=0, sticky=tk.W, pady=(0, 8), padx=(0, 4))
-
-        ttk.Label(size_color_frame, text="Cor do Texto:").grid(row=0, column=1, sticky=tk.W, pady=(0, 2))
-        self.color_combobox = ttk.Combobox(
-            size_color_frame,
-            textvariable=self.color_var,
-            values=list(self.COLOR_MAP.keys()),
-            state="readonly",
-            width=12
-        )
-        self.color_combobox.grid(row=1, column=1, sticky=tk.W, pady=(0, 8))
-
-        custom_color_btn = ttk.Button(prop_frame, text="Selecionar Outra Cor...", command=self._choose_custom_color)
-        custom_color_btn.pack(fill=tk.X, pady=(2, 4))
-
-        separator2 = tk.Frame(sidebar, height=1, bg="#E8E8E8")
-        separator2.pack(fill=tk.X, padx=16, pady=12)
 
         # Generate Button
         gen_pdf_btn = ttk.Button(sidebar, text="Gerar PDF A4", style="Action.TButton", command=self._generate_pdf)
@@ -162,8 +225,7 @@ class BannerApp(tk.Tk):
 
         instructions = (
             "• Clique e arraste para mover itens.\n\n"
-            "• Selecione um texto para editar seu conteúdo, tamanho e cor em tempo real no painel acima.\n\n"
-            "• Clique duplo no texto como alternativa rápida para edição.\n\n"
+            "• Clique duplo no texto para editar seu conteúdo.\n\n"
             "• Roda do Mouse (ou teclas + e -) para redimensionar item selecionado.\n\n"
             "• Delete para remover o item selecionado."
         )
@@ -199,64 +261,37 @@ class BannerApp(tk.Tk):
         # Draw Background Template elements
         self._draw_canvas_background()
 
+        # Create default text fields replacing the purple/indigo rectangles
+        self._create_default_text_fields()
+
     def _draw_canvas_background(self) -> None:
-        logo_path = self._resolve_logo_path()
-        # Draw background logo
-        if logo_path.exists():
-            try:
-                logo_img = Image.open(logo_path)
-                h_target = 35
-                w_target = int(logo_img.width * (h_target / logo_img.height))
-                logo_resized = logo_img.resize((w_target, h_target), Image.Resampling.LANCZOS)
-                self.logo_photo = ImageTk.PhotoImage(logo_resized)
-                self.canvas.create_image(
-                    42, 42,
-                    image=self.logo_photo,
-                    anchor=tk.NW,
-                    state=tk.DISABLED,
-                    tags="background"
-                )
-            except Exception:
-                # Fallback to text if image fails to load
-                self.canvas.create_text(
-                    42, 42,
-                    text="SYSC",
-                    font=("Helvetica-Bold", 16),
-                    fill="#1B2A6B",
-                    anchor=tk.NW,
-                    state=tk.DISABLED,
-                    tags="background"
-                )
-        else:
-            self.canvas.create_text(
-                42, 42,
-                text="SYSC",
-                font=("Helvetica-Bold", 16),
-                fill="#1B2A6B",
+        """Draw the banner template image as the locked A4 background."""
+        template_path = BANNER_TEMPLATE
+        if not template_path.exists():
+            # Fallback: plain white canvas
+            return
+        try:
+            import numpy as np
+            tmpl_img = Image.open(template_path).convert("RGBA")
+            tmpl_resized = tmpl_img.resize((CANVAS_W, CANVAS_H), Image.Resampling.LANCZOS)
+
+            # Convert near-white background pixels to transparent so custom background image shows through
+            data = np.array(tmpl_resized)
+            r, g, b, a = data[:, :, 0], data[:, :, 1], data[:, :, 2], data[:, :, 3]
+            white_areas = (r > 240) & (g > 240) & (b > 240)
+            data[:, :, 3][white_areas] = 0
+            tmpl_transparent = Image.fromarray(data)
+
+            self._bg_photo = ImageTk.PhotoImage(tmpl_transparent)
+            self.canvas.create_image(
+                0, 0,
+                image=self._bg_photo,
                 anchor=tk.NW,
                 state=tk.DISABLED,
                 tags="background"
             )
-
-        # Draw background divider line
-        self.canvas.create_line(
-            42, 105, 595 - 42, 105,
-            fill="#C86B2A",
-            width=2,
-            state=tk.DISABLED,
-            tags="background"
-        )
-
-        # Draw background footer text
-        self.canvas.create_text(
-            595 - 42, 814,
-            text="SYSC System Control",
-            font=("Helvetica", 8),
-            fill="#888888",
-            anchor=tk.NE,
-            state=tk.DISABLED,
-            tags="background"
-        )
+        except Exception as exc:
+            print(f"[WARN] Falha ao carregar template: {exc}")
 
     def _bind_events(self) -> None:
         # Mouse Canvas bindings
@@ -264,17 +299,10 @@ class BannerApp(tk.Tk):
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         
-        # Mouse wheel for scaling
-        self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
-
         # Keyboard bindings (global)
         self.bind("<Control-v>", self._paste_image)
         self.bind("<Control-V>", self._paste_image)
         self.bind("<Delete>", self._delete_selected)
-        self.bind("<plus>", lambda e: self._resize_selected(1.1))
-        self.bind("<minus>", lambda e: self._resize_selected(0.9))
-        self.bind("<KP_Add>", lambda e: self._resize_selected(1.1))
-        self.bind("<KP_Subtract>", lambda e: self._resize_selected(0.9))
 
     def _get_item_under_cursor(self, x: int, y: int) -> int | None:
         # Find all items overlapping a small box around the cursor
@@ -284,7 +312,7 @@ class BannerApp(tk.Tk):
         # We traverse in reverse to target the visually top-most clicked user element first.
         for item_id in reversed(clicked_items):
             tags = self.canvas.gettags(item_id)
-            if "background" in tags or "indicator" in tags:
+            if "background" in tags or "indicator" in tags or "custom_background" in tags:
                 continue
             if item_id in self.elements:
                 return item_id
@@ -324,16 +352,13 @@ class BannerApp(tk.Tk):
                     parent=self
                 )
                 if new_text is not None:
-                    # Update sidebar entry (which triggers trace update automatically)
+                    elem["content"] = new_text
+                    self.canvas.itemconfig(item_id, text=new_text)
+                    self._update_selection_indicator()
+                    
+                    self._updating_sidebar = True
                     self.text_var.set(new_text)
-
-    def _on_mouse_wheel(self, event: tk.Event) -> None:
-        if not self.selected_item_id:
-            return
-        if event.delta > 0:
-            self._resize_selected(1.1)
-        else:
-            self._resize_selected(0.9)
+                    self._updating_sidebar = False
 
     def _update_selection_indicator(self) -> None:
         if self.selection_box_id:
@@ -428,7 +453,16 @@ class BannerApp(tk.Tk):
             self.color_var.set(hex_color)
 
     def _add_text(self) -> None:
-        text_content = self.text_var.get().strip() or "Texto Personalizado"
+        text_content = simpledialog.askstring(
+            "Adicionar Texto",
+            "Digite o texto:",
+            initialvalue="Texto Personalizado",
+            parent=self
+        )
+        if text_content is None:
+            return
+
+        text_content = text_content.strip() or "Texto Personalizado"
         font_size = self.font_size_var.get()
         color_name = self.color_var.get()
         hex_color = self._map_color_name_to_hex(color_name)
@@ -448,6 +482,7 @@ class BannerApp(tk.Tk):
         }
         self.selected_item_id = text_id
         self._update_selection_indicator()
+        self._raise_all_texts_to_front()
 
     def _paste_image(self, event: tk.Event | None = None) -> None:
         try:
@@ -462,8 +497,12 @@ class BannerApp(tk.Tk):
             for path_str in img:
                 try:
                     path = Path(str(path_str))
-                    if path.exists() and path.suffix.lower() in [".png", ".jpg", ".jpeg", ".webp", ".bmp"]:
-                        pil_img = Image.open(path)
+                    suffix = path.suffix.lower()
+                    if path.exists() and suffix in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".pdf"]:
+                        if suffix == ".pdf":
+                            pil_img = self._load_pdf_as_image(path)
+                        else:
+                            pil_img = Image.open(path)
                         break
                 except Exception:
                     pass
@@ -471,8 +510,12 @@ class BannerApp(tk.Tk):
             # Clipboard has single file path string
             try:
                 path = Path(img)
-                if path.exists() and path.suffix.lower() in [".png", ".jpg", ".jpeg", ".webp", ".bmp"]:
-                    pil_img = Image.open(path)
+                suffix = path.suffix.lower()
+                if path.exists() and suffix in [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".pdf"]:
+                    if suffix == ".pdf":
+                        pil_img = self._load_pdf_as_image(path)
+                    else:
+                        pil_img = Image.open(path)
             except Exception:
                 pass
         elif isinstance(img, Image.Image):
@@ -488,86 +531,131 @@ class BannerApp(tk.Tk):
 
         self._add_image_to_canvas(pil_img)
 
+    def _load_pdf_as_image(self, path: Path) -> Image.Image:
+        """Render the first page of a PDF file as a PIL Image using PyMuPDF.
+
+        Uses 150 DPI for a good balance between quality and memory usage.
+        Returns an RGB PIL Image ready to be placed on the canvas.
+        """
+        doc = fitz.open(str(path))
+        try:
+            page = doc[0]  # Render only the first page
+            # 72 pt/inch is the internal PDF unit; 150/72 ≈ 2.08× scale
+            mat = fitz.Matrix(150 / 72, 150 / 72)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        finally:
+            doc.close()
+        return pil_img
+
     def _import_image_file(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Selecionar Imagem para Importação",
+        path_str = filedialog.askopenfilename(
+            title="Selecionar Imagem ou PDF para Importação",
             filetypes=[
+                ("Imagens e PDF", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.pdf"),
                 ("Imagens", "*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
+                ("PDF", "*.pdf"),
                 ("Todos os arquivos", "*.*")
             ],
             parent=self
         )
-        if path:
+        if path_str:
+            path = Path(path_str)
             try:
-                pil_img = Image.open(path)
+                if path.suffix.lower() == ".pdf":
+                    pil_img = self._load_pdf_as_image(path)
+                else:
+                    pil_img = Image.open(path)
                 self._add_image_to_canvas(pil_img)
             except Exception as exc:
-                messagebox.showerror("Erro ao abrir imagem", f"Não foi possível carregar a imagem selecionada: {exc}")
+                messagebox.showerror("Erro ao abrir arquivo", f"Não foi possível carregar o arquivo selecionado: {exc}")
+
+    def _select_background_image(self) -> None:
+        path_str = filedialog.askopenfilename(
+            title="Selecionar Imagem de Fundo",
+            filetypes=[
+                ("Imagens e PDF", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.pdf"),
+                ("Imagens", "*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
+                ("PDF", "*.pdf"),
+                ("Todos os arquivos", "*.*")
+            ],
+            parent=self
+        )
+        if path_str:
+            path = Path(path_str)
+            try:
+                if path.suffix.lower() == ".pdf":
+                    pil_img = self._load_pdf_as_image(path)
+                else:
+                    pil_img = Image.open(path)
+
+                # Fit to full A4 page (cover mode)
+                cover_img = fit_image_cover(pil_img, CANVAS_W, CANVAS_H)
+                self.bg_image_data = cover_img
+                self._update_background_image_canvas()
+            except Exception as exc:
+                messagebox.showerror("Erro ao abrir imagem de fundo", f"Não foi possível carregar o arquivo selecionado: {exc}")
+
+    def _remove_background_image(self) -> None:
+        self.bg_image_data = None
+        if self._custom_bg_canvas_id:
+            self.canvas.delete(self._custom_bg_canvas_id)
+            self._custom_bg_canvas_id = None
+        self._custom_bg_photo = None
+
+    def _update_background_image_canvas(self) -> None:
+        if self.bg_image_data is None:
+            return
+
+        self._custom_bg_photo = ImageTk.PhotoImage(self.bg_image_data)
+
+        if self._custom_bg_canvas_id:
+            self.canvas.itemconfig(self._custom_bg_canvas_id, image=self._custom_bg_photo)
+        else:
+            self._custom_bg_canvas_id = self.canvas.create_image(
+                0, 0,
+                image=self._custom_bg_photo,
+                anchor=tk.NW,
+                state=tk.DISABLED,
+                tags="custom_background"
+            )
+        # Ensure it is at the very bottom of the canvas stacking order
+        self.canvas.tag_lower(self._custom_bg_canvas_id)
 
     def _add_image_to_canvas(self, pil_img: Image.Image) -> None:
-        # Initial scaling if too big
-        max_w, max_h = 300, 300
-        w, h = pil_img.size
-        ratio = min(max_w / w, max_h / h)
-        if ratio < 1.0:
-            w = int(w * ratio)
-            h = int(h * ratio)
+        # Find next slot based on current number of images
+        current_images = [eid for eid, el in self.elements.items() if el["type"] == "image"]
+        idx = len(current_images) % 4
+        box = BOXES[idx]
 
-        display_img = pil_img.resize((w, h), Image.Resampling.LANCZOS)
-        photo_img = ImageTk.PhotoImage(display_img)
+        # Slot dimensions in canvas pixels
+        w, h = int(box["w"]), int(box["h"])
 
-        # Place image near center/top
+        # Fit the image proportionally inside the slot (object-fit: contain).
+        # The returned image is exactly (w x h) RGBA with transparent padding.
+        fitted_img = fit_image_contain(pil_img, w, h)
+
+        photo_img = ImageTk.PhotoImage(fitted_img)
+
+        # Place image exactly inside the slot coordinates
         img_id = self.canvas.create_image(
-            150, 150,
+            int(box["x"]), int(box["y"]),
             image=photo_img,
             anchor=tk.NW
         )
 
         self.elements[img_id] = {
             "type": "image",
-            "content": pil_img, # Keep original PIL
-            "display_img": display_img,
+            "content": fitted_img,  # RGBA image with contain layout (used by PDF generator)
+            "display_img": fitted_img,
             "photo_img": photo_img,
             "width": w,
             "height": h
         }
-        
+
         self.selected_item_id = img_id
         self._update_selection_indicator()
-
-    def _resize_selected(self, factor: float) -> None:
-        if not self.selected_item_id:
-            return
-        elem = self.elements.get(self.selected_item_id)
-        if not elem:
-            return
-
-        if elem["type"] == "image":
-            new_w = max(20, int(elem["width"] * factor))
-            new_h = max(20, int(elem["height"] * factor))
-            elem["width"] = new_w
-            elem["height"] = new_h
-
-            display_img = elem["content"].resize((new_w, new_h), Image.Resampling.LANCZOS)
-            photo_img = ImageTk.PhotoImage(display_img)
-            elem["display_img"] = display_img
-            elem["photo_img"] = photo_img
-
-            self.canvas.itemconfig(self.selected_item_id, image=photo_img)
-            self._update_selection_indicator()
-
-        elif elem["type"] == "text":
-            new_size = max(6, int(elem["font_size"] * factor))
-            elem["font_size"] = new_size
-            self.canvas.itemconfig(
-                self.selected_item_id,
-                font=("Helvetica", new_size)
-            )
-            self._update_selection_indicator()
-            # Sync size back to spinbox
-            self._updating_sidebar = True
-            self.font_size_var.set(new_size)
-            self._updating_sidebar = False
+        self._raise_all_texts_to_front()
 
     def _delete_selected(self, event: tk.Event | None = None) -> None:
         if self.selected_item_id:
@@ -584,6 +672,7 @@ class BannerApp(tk.Tk):
             self.elements.clear()
             self.selected_item_id = None
             self._update_selection_indicator()
+            self._create_default_text_fields()
 
     def _generate_pdf(self) -> None:
         if not self.elements:
@@ -619,7 +708,11 @@ class BannerApp(tk.Tk):
         logo_path = self._resolve_logo_path()
         output_path = get_default_output_path()
 
-        data = BannerData(elements=elem_list)
+        # Sort elements so that all images are placed first, and all texts are placed after them
+        # (This ensures that texts are drawn on top of images in the PDF)
+        images = [e for e in elem_list if e["type"] == "image"]
+        texts = [e for e in elem_list if e["type"] == "text"]
+        data = BannerData(elements=images + texts, background_image=self.bg_image_data)
 
         try:
             generate_banner_pdf_fixed(data, output_path, logo_path)
@@ -633,6 +726,35 @@ class BannerApp(tk.Tk):
             parent=self
         ):
             os_startfile(output_path.parent)
+
+    def _create_default_text_fields(self) -> None:
+        """Create default text fields replacing the purple/indigo rectangles."""
+        default_fields = [
+            {"x": 335.8, "y": 89.2, "content": "Clique duplo para editar"},
+            {"x": 335.8, "y": 250.9, "content": "Clique duplo para editar"},
+            {"x": 40.4, "y": 476.6, "content": "Clique duplo para editar"}
+        ]
+        
+        for f in default_fields:
+            text_id = self.canvas.create_text(
+                int(f["x"]), int(f["y"]),
+                text=f["content"],
+                font=("Helvetica", 14),
+                fill="#000000",
+                anchor=tk.NW
+            )
+            self.elements[text_id] = {
+                "type": "text",
+                "content": f["content"],
+                "font_size": 14,
+                "color": "#000000"
+            }
+
+    def _raise_all_texts_to_front(self) -> None:
+        """Bring all text elements on the canvas to the front."""
+        for item_id, elem in list(self.elements.items()):
+            if elem["type"] == "text":
+                self.canvas.tag_raise(item_id)
 
     def _resolve_logo_path(self) -> Path:
         config_path = APP_DIR / "config.json"
