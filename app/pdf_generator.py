@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+import numpy as np
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
@@ -27,6 +29,8 @@ LIGHT_GRAY  = colors.HexColor("#E8E8E8")
 TEXT_GRAY   = colors.HexColor("#333333")
 
 _THIS_DIR = Path(__file__).resolve().parent.parent
+ASSETS_DIR = _THIS_DIR / "assets"
+BANNER_TEMPLATE = ASSETS_DIR / "banner_template.png"
 
 # Scale factor: Tkinter canvas pixels -> ReportLab points (both 595x842 so scale≈1)
 CANVAS_W = 595
@@ -86,8 +90,9 @@ def _draw_header(c: canvas.Canvas, logo_path: Path) -> None:
     """Draw the SYSC branded header confined to the header area (above image slots).
 
     The header area extends from the top of the page to HEADER_BOTTOM_PT
-    (≈ 74 pt from top). Logo and lines are placed proportionally within
-    this strip to avoid overlapping image slots.
+    (≈ 74 pt from top). Logo, lines, and top-right elements (Escaneie-me, arrow,
+    and QR code) are placed proportionally within this strip to avoid overlapping
+    image slots.
     """
     # Available header height in points
     available_h = HEADER_BOTTOM_PT   # ≈ 74.1 pt
@@ -112,6 +117,34 @@ def _draw_header(c: canvas.Canvas, logo_path: Path) -> None:
             mask="auto",
         )
 
+    # Top-right header section: Escaneie-me text, arrow, and QR code
+    # Extracted from banner_template.png (x=700..1414, y=0..130 in 1414x2000 coords)
+    if BANNER_TEMPLATE.exists():
+        try:
+            tmpl_img = Image.open(BANNER_TEMPLATE).convert("RGBA")
+            # Crop top-right section containing text, arrow, and QR code above decorative lines
+            header_tr = tmpl_img.crop((700, 0, 1414, 130))
+            data = np.array(header_tr)
+            r, g, b, a = data[:, :, 0], data[:, :, 1], data[:, :, 2], data[:, :, 3]
+            white_areas = (r > 240) & (g > 240) & (b > 240)
+            data[:, :, 3][white_areas] = 0
+            tr_transparent = Image.fromarray(data)
+
+            tr_w = (1414 - 700) * PAGE_WIDTH / 1414
+            tr_h = 130 * PAGE_HEIGHT / TEMPLATE_ORIG_H
+            tr_x = 700 * PAGE_WIDTH / 1414
+            tr_y = PAGE_HEIGHT - tr_h
+
+            c.drawImage(
+                ImageReader(tr_transparent),
+                tr_x, tr_y,
+                width=tr_w,
+                height=tr_h,
+                mask="auto"
+            )
+        except Exception as exc:
+            print(f"[WARN] Falha ao renderizar elementos do QR Code no cabeçalho: {exc}")
+
     # Decorative lines at the BOTTOM of the header strip
     # (positioned just above HEADER_BOTTOM_PT so they separate header from image area)
     orange_y_from_top = available_h - 10   # ≈ 64 pt from top
@@ -122,14 +155,15 @@ def _draw_header(c: canvas.Canvas, logo_path: Path) -> None:
 
     c.setStrokeColor(SYSC_ORANGE)
     c.setLineWidth(3)
-    c.line(MARGIN, line_y_orange, PAGE_WIDTH - MARGIN, line_y_orange)
+    c.line(0, line_y_orange, PAGE_WIDTH, line_y_orange)
 
     c.setStrokeColor(SYSC_BLUE)
     c.setLineWidth(1.2)
-    c.line(MARGIN, line_y_blue, PAGE_WIDTH - MARGIN, line_y_blue)
+    c.line(0, line_y_blue, PAGE_WIDTH, line_y_blue)
 
     c.setStrokeColor(colors.black)
     c.setLineWidth(1)
+
 
 
 # ---------------------------------------------------------------------------
@@ -142,8 +176,9 @@ def _draw_footer(c: canvas.Canvas) -> None:
     """Draw the SYSC branded footer confined to the footer area (below image slots).
 
     The footer area extends from FOOTER_TOP_PT (≈ 782 pt from top) to the
-    bottom of the page (≈ 60 pt tall). Lines and text are placed within this
-    strip to avoid overlapping image slots.
+    bottom of the page (≈ 60 pt tall). Decorative lines are drawn via
+    ReportLab, and the contact section (icons, underlined text) is extracted
+    from the banner template image to match the editor exactly.
     """
     # In ReportLab (y from bottom), the footer occupies 0 to FOOTER_HEIGHT_PT.
     # Place the decorative lines near the TOP of the footer strip
@@ -153,28 +188,61 @@ def _draw_footer(c: canvas.Canvas) -> None:
 
     c.setStrokeColor(SYSC_ORANGE)
     c.setLineWidth(3)
-    c.line(MARGIN, orange_y_rl, PAGE_WIDTH - MARGIN, orange_y_rl)
+    c.line(0, orange_y_rl, PAGE_WIDTH, orange_y_rl)
 
     c.setStrokeColor(SYSC_BLUE)
     c.setLineWidth(1.2)
-    c.line(MARGIN, blue_y_rl, PAGE_WIDTH - MARGIN, blue_y_rl)
+    c.line(0, blue_y_rl, PAGE_WIDTH, blue_y_rl)
 
     c.setStrokeColor(colors.black)
     c.setLineWidth(1)
 
-    # Contact text centred in the lower half of the footer strip
-    text_y = FOOTER_HEIGHT_PT * 0.25    # ≈ 15 pt from bottom
-    c.setFont("Helvetica", 8)
-    c.setFillColor(SYSC_BLUE)
+    # Contact section: icons, underlined text extracted from banner template.
+    # This region (y=1915..2000 in the 1414×2000 template) contains the
+    # location/email/phone icons and the underlined contact text that the
+    # previous programmatic approach was unable to reproduce.
+    if BANNER_TEMPLATE.exists():
+        try:
+            tmpl_img = Image.open(BANNER_TEMPLATE).convert("RGBA")
 
-    col_w  = CONTENT_WIDTH / 3
-    col1_x = MARGIN
-    col2_x = MARGIN + col_w
-    col3_x = MARGIN + col_w * 2
+            # Fix the incomplete phone underline in the template.
+            # The phone text "+55 11 5589 9925" spans x≈1105..1384 but the
+            # existing underline only reaches x≈1200.  We extend it to match
+            # the other two underlines which span the full text width.
+            tmpl_data = np.array(tmpl_img)
+            # Sample the underline colour from an existing pixel (y=1970, x=1150)
+            underline_color = tmpl_data[1970, 1150].copy()
+            # Draw the missing portion of the underline (rows 1970-1971,
+            # matching the thickness of the SaoPaulo/contato underlines)
+            for uy in (1970, 1971):
+                for ux in range(1201, 1385):
+                    tmpl_data[uy, ux] = underline_color
 
-    c.drawCentredString(col1_x + col_w / 2, text_y, "SãoPaulo/Brasil")
-    c.drawCentredString(col2_x + col_w / 2, text_y, "contato@sysc.com.br")
-    c.drawCentredString(col3_x + col_w / 2, text_y, "+55 11 5589 9925")
+            tmpl_img = Image.fromarray(tmpl_data)
+
+            # Crop the contact section (below the decorative lines)
+            footer_contact = tmpl_img.crop((0, 1915, 1414, 2000))
+            data = np.array(footer_contact)
+            r, g, b, a = data[:, :, 0], data[:, :, 1], data[:, :, 2], data[:, :, 3]
+            white_areas = (r > 240) & (g > 240) & (b > 240)
+            data[:, :, 3][white_areas] = 0
+            footer_transparent = Image.fromarray(data)
+
+            # Map template coordinates to PDF page coordinates
+            fc_h = (2000 - 1915) * PAGE_HEIGHT / TEMPLATE_ORIG_H
+            fc_y_rl = 0  # bottom of page (ReportLab origin)
+            fc_x = 0
+            fc_w = PAGE_WIDTH
+
+            c.drawImage(
+                ImageReader(footer_transparent),
+                fc_x, fc_y_rl,
+                width=fc_w,
+                height=fc_h,
+                mask="auto"
+            )
+        except Exception as exc:
+            print(f"[WARN] Falha ao renderizar elementos do rodapé: {exc}")
 
     c.setFillColor(colors.black)
 

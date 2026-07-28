@@ -273,6 +273,21 @@ class BannerApp(tk.Tk):
         try:
             import numpy as np
             tmpl_img = Image.open(template_path).convert("RGBA")
+            
+            # Fix the incomplete phone underline in the template.
+            # The phone text "+55 11 5589 9925" spans x≈1105..1384 but the
+            # existing underline only reaches x≈1200. We extend it to match
+            # the other two underlines which span the full text width.
+            tmpl_data = np.array(tmpl_img)
+            # Sample the underline colour from an existing pixel (y=1970, x=1150)
+            underline_color = tmpl_data[1970, 1150].copy()
+            # Draw the missing portion of the underline (rows 1970-1971,
+            # matching the thickness of the SaoPaulo/contato underlines)
+            for uy in (1970, 1971):
+                for ux in range(1201, 1385):
+                    tmpl_data[uy, ux] = underline_color
+            tmpl_img = Image.fromarray(tmpl_data)
+
             tmpl_resized = tmpl_img.resize((CANVAS_W, CANVAS_H), Image.Resampling.LANCZOS)
 
             # Convert near-white background pixels to transparent so custom background image shows through
