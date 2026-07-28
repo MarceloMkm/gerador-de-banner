@@ -125,9 +125,13 @@ def _draw_header(c: canvas.Canvas, logo_path: Path) -> None:
             # Crop top-right section containing text, arrow, and QR code above decorative lines
             header_tr = tmpl_img.crop((700, 0, 1414, 130))
             data = np.array(header_tr)
-            r, g, b, a = data[:, :, 0], data[:, :, 1], data[:, :, 2], data[:, :, 3]
-            white_areas = (r > 240) & (g > 240) & (b > 240)
-            data[:, :, 3][white_areas] = 0
+            
+            # Perfect alpha extraction for black text/icons antialiased against white
+            max_c = data[:, :, :3].max(axis=2).astype(float)
+            alpha = (255 - max_c).clip(0, 255).astype(np.uint8)
+            data[:, :, :3] = 0
+            data[:, :, 3] = alpha
+            
             tr_transparent = Image.fromarray(data)
 
             tr_w = (1414 - 700) * PAGE_WIDTH / 1414
@@ -223,9 +227,13 @@ def _draw_footer(c: canvas.Canvas) -> None:
             # Crop the contact section (below the decorative lines)
             footer_contact = tmpl_img.crop((0, 1915, 1414, 2000))
             data = np.array(footer_contact)
-            r, g, b, a = data[:, :, 0], data[:, :, 1], data[:, :, 2], data[:, :, 3]
-            white_areas = (r > 240) & (g > 240) & (b > 240)
-            data[:, :, 3][white_areas] = 0
+            
+            # Perfect alpha extraction for black text/icons antialiased against white
+            max_c = data[:, :, :3].max(axis=2).astype(float)
+            alpha = (255 - max_c).clip(0, 255).astype(np.uint8)
+            data[:, :, :3] = 0
+            data[:, :, 3] = alpha
+            
             footer_transparent = Image.fromarray(data)
 
             # Map template coordinates to PDF page coordinates
