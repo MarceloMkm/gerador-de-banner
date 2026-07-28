@@ -125,7 +125,8 @@ class BannerApp(tk.Tk):
         self.drag_start_y = 0
 
         # Background image state
-        self.bg_image_data = None
+        self.bg_image_data = None          # lightened version shown on canvas / exported
+        self._bg_image_original = None     # original full-quality image (kept for re-processing)
         self._custom_bg_canvas_id = None
         self._custom_bg_photo = None
         
@@ -606,17 +607,40 @@ class BannerApp(tk.Tk):
 
                 # Fit to full A4 page (cover mode)
                 cover_img = fit_image_cover(pil_img, CANVAS_W, CANVAS_H)
-                self.bg_image_data = cover_img
+                self._bg_image_original = cover_img
+                self.bg_image_data = self._lighten_background(cover_img)
                 self._update_background_image_canvas()
             except Exception as exc:
                 messagebox.showerror("Erro ao abrir imagem de fundo", f"Não foi possível carregar o arquivo selecionado: {exc}")
 
     def _remove_background_image(self) -> None:
         self.bg_image_data = None
+        self._bg_image_original = None
         if self._custom_bg_canvas_id:
             self.canvas.delete(self._custom_bg_canvas_id)
             self._custom_bg_canvas_id = None
         self._custom_bg_photo = None
+
+    @staticmethod
+    def _lighten_background(img: Image.Image, opacity: float = 0.25) -> Image.Image:
+        """Lighten a background image by blending it with white.
+
+        Parameters
+        ----------
+        img : PIL.Image.Image
+            The original RGBA background image at full resolution.
+        opacity : float
+            How much of the original image to keep (0.0 = fully white,
+            1.0 = fully original).  Default 0.25 keeps the image subtle.
+
+        Returns an RGBA image with the same dimensions and resolution.
+        """
+        img = img.convert("RGBA")
+        # Create a white layer the same size
+        white = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        # Blend: result = white * (1 - opacity) + img * opacity
+        blended = Image.blend(white, img, opacity)
+        return blended
 
     def _update_background_image_canvas(self) -> None:
         if self.bg_image_data is None:

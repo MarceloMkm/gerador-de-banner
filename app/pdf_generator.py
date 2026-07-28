@@ -225,7 +225,7 @@ def _draw_footer(c: canvas.Canvas) -> None:
             tmpl_img = Image.fromarray(tmpl_data)
 
             # Crop the contact section (below the decorative lines)
-            footer_contact = tmpl_img.crop((0, 1915, 1414, 2000))
+            footer_contact = tmpl_img.crop((0, 1916, 1414, 2000))
             data = np.array(footer_contact)
             
             # Perfect alpha extraction for black text/icons antialiased against white
@@ -237,7 +237,7 @@ def _draw_footer(c: canvas.Canvas) -> None:
             footer_transparent = Image.fromarray(data)
 
             # Map template coordinates to PDF page coordinates
-            fc_h = (2000 - 1915) * PAGE_HEIGHT / TEMPLATE_ORIG_H
+            fc_h = (2000 - 1916) * PAGE_HEIGHT / TEMPLATE_ORIG_H
             fc_y_rl = 0  # bottom of page (ReportLab origin)
             fc_x = 0
             fc_w = PAGE_WIDTH
