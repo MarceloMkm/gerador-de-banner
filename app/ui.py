@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk, simpledialog
 import fitz  # PyMuPDF — PDF rendering
 from PIL import Image, ImageTk, ImageGrab
 
+from app.background_removal import remove_image_background
 from app.pdf_generator import BannerData, generate_banner_pdf_fixed, get_default_output_path
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -194,6 +196,13 @@ class BannerApp(tk.Tk):
 
         import_img_btn = ttk.Button(btn_frame, text="Importar Imagem...", command=self._import_image_file)
         import_img_btn.pack(fill=tk.X, pady=4)
+
+        import_no_bg_btn = ttk.Button(
+            btn_frame,
+            text="Importar Imagem sem Fundo",
+            command=self._import_image_without_background,
+        )
+        import_no_bg_btn.pack(fill=tk.X, pady=4)
 
         bg_img_btn = ttk.Button(btn_frame, text="Imagem de fundo", command=self._select_background_image)
         bg_img_btn.pack(fill=tk.X, pady=4)
@@ -564,27 +573,95 @@ class BannerApp(tk.Tk):
             doc.close()
         return pil_img
 
+    def _pick_import_file(self, title: str, filetypes: list[tuple[str, str]]) -> Path | None:
+        path_str = filedialog.askopenfilename(title=title, filetypes=filetypes, parent=self)
+        return Path(path_str) if path_str else None
+
+    def _load_image_from_path(self, path: Path) -> Image.Image:
+        if path.suffix.lower() == ".pdf":
+            return self._load_pdf_as_image(path)
+        return Image.open(path)
+
     def _import_image_file(self) -> None:
-        path_str = filedialog.askopenfilename(
-            title="Selecionar Imagem ou PDF para Importação",
-            filetypes=[
+        path = self._pick_import_file(
+            "Selecionar Imagem ou PDF para Importação",
+            [
                 ("Imagens e PDF", "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.pdf"),
                 ("Imagens", "*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
                 ("PDF", "*.pdf"),
-                ("Todos os arquivos", "*.*")
+                ("Todos os arquivos", "*.*"),
             ],
-            parent=self
         )
-        if path_str:
-            path = Path(path_str)
+        if not path:
+            return
+        try:
+            self._add_image_to_canvas(self._load_image_from_path(path))
+        except Exception as exc:
+            messagebox.showerror("Erro ao abrir arquivo", f"Não foi possível carregar o arquivo selecionado: {exc}")
+
+    def _show_loading_indicator(self, message: str) -> tk.Toplevel:
+        win = tk.Toplevel(self)
+        win.title("")
+        win.transient(self)
+        win.resizable(False, False)
+        win.grab_set()
+
+        frame = ttk.Frame(win, padding=20)
+        frame.pack()
+        ttk.Label(frame, text=message, font=("Segoe UI", 10)).pack()
+
+        win.update_idletasks()
+        x = self.winfo_rootx() + (self.winfo_width() // 2) - (win.winfo_width() // 2)
+        y = self.winfo_rooty() + (self.winfo_height() // 2) - (win.winfo_height() // 2)
+        win.geometry(f"+{x}+{y}")
+        return win
+
+    def _finish_background_import(
+        self,
+        pil_img: Image.Image | None,
+        error: Exception | None,
+        loading_win: tk.Toplevel,
+    ) -> None:
+        try:
+            loading_win.grab_release()
+            loading_win.destroy()
+        except tk.TclError:
+            pass
+
+        if error is not None:
+            messagebox.showerror(
+                "Não foi possível remover o fundo",
+                "Não conseguimos remover o fundo desta imagem.\n\n"
+                "Tente outra imagem ou use \"Importar Imagem...\".",
+                parent=self,
+            )
+            return
+
+        if pil_img is not None:
+            self._add_image_to_canvas(pil_img)
+
+    def _import_image_without_background(self) -> None:
+        path = self._pick_import_file(
+            "Selecionar Imagem sem Fundo",
+            [
+                ("Imagens", "*.png;*.jpg;*.jpeg;*.webp"),
+                ("Todos os arquivos", "*.*"),
+            ],
+        )
+        if not path:
+            return
+
+        loading = self._show_loading_indicator("Removendo fundo...")
+
+        def worker() -> None:
             try:
-                if path.suffix.lower() == ".pdf":
-                    pil_img = self._load_pdf_as_image(path)
-                else:
-                    pil_img = Image.open(path)
-                self._add_image_to_canvas(pil_img)
+                pil_img = self._load_image_from_path(path)
+                result = remove_image_background(pil_img)
+                self.after(0, lambda r=result: self._finish_background_import(r, None, loading))
             except Exception as exc:
-                messagebox.showerror("Erro ao abrir arquivo", f"Não foi possível carregar o arquivo selecionado: {exc}")
+                self.after(0, lambda e=exc: self._finish_background_import(None, e, loading))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _select_background_image(self) -> None:
         path_str = filedialog.askopenfilename(
