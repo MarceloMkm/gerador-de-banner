@@ -378,7 +378,10 @@ class BannerApp(tk.Tk):
                 )
                 if new_text is not None:
                     elem["content"] = new_text
-                    self.canvas.itemconfig(item_id, text=new_text)
+                    display_text = new_text
+                    if display_text == "" and elem.get("is_default_field"):
+                        display_text = "Clique duplo para editar"
+                    self.canvas.itemconfig(item_id, text=display_text)
                     self._update_selection_indicator()
                     
                     self._updating_sidebar = True
@@ -435,7 +438,10 @@ class BannerApp(tk.Tk):
         if elem and elem["type"] == "text":
             new_text = self.text_var.get()
             elem["content"] = new_text
-            self.canvas.itemconfig(self.selected_item_id, text=new_text)
+            display_text = new_text
+            if display_text == "" and elem.get("is_default_field"):
+                display_text = "Clique duplo para editar"
+            self.canvas.itemconfig(self.selected_item_id, text=display_text)
             self._update_selection_indicator()
 
     def _on_sidebar_font_size_change(self, *args) -> None:
@@ -812,6 +818,8 @@ class BannerApp(tk.Tk):
                     "height": elem["height"]
                 })
             elif elem["type"] == "text":
+                if elem.get("is_default_field") and elem["content"] == "":
+                    continue
                 elem_list.append({
                     "type": "text",
                     "content": elem["content"],
@@ -846,22 +854,23 @@ class BannerApp(tk.Tk):
     def _create_default_text_fields(self) -> None:
         """Create default text fields replacing the purple/indigo rectangles."""
         default_fields = [
-            {"x": 335.8, "y": 89.2, "content": "Clique duplo para editar"},
-            {"x": 335.8, "y": 250.9, "content": "Clique duplo para editar"},
-            {"x": 40.4, "y": 476.6, "content": "Clique duplo para editar"}
+            {"x": 335.8, "y": 89.2},
+            {"x": 335.8, "y": 250.9},
+            {"x": 40.4, "y": 476.6}
         ]
         
         for f in default_fields:
             text_id = self.canvas.create_text(
                 int(f["x"]), int(f["y"]),
-                text=f["content"],
+                text="Clique duplo para editar",
                 font=("Helvetica", 14),
                 fill="#000000",
                 anchor=tk.NW
             )
             self.elements[text_id] = {
                 "type": "text",
-                "content": f["content"],
+                "content": "",
+                "is_default_field": True,
                 "font_size": 14,
                 "color": "#000000"
             }
